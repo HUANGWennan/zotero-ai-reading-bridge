@@ -11,6 +11,10 @@
 
 这是 [LLM for Zotero](https://github.com/yilewang/llm-for-zotero) 和 [Sync for Zotero](https://github.com/yilewang/sync-for-zotero) 的非官方定制组合。需要同时安装 Zotero 插件和浏览器扩展。
 
+## 网页快照 PDF 和侧栏预览
+
+从 GitHub 下载完整仓库，在根目录运行 `python3 tools/build-preview.py`，再从 Zotero 插件管理器安装生成的 XPI。这个预览包在同一个安装包里提供网页快照转 PDF 和侧栏切换保留草稿，配合下面的 **0.0.19.14** 浏览器扩展试用。首次绑定聊天时会发送当前快照生成的 PDF，请只在有权上传该材料时使用。预览版仍需在不同 Zotero 环境和真实网页会话下验证。
+
 ## 安装
 
 1. 下载 [Zotero 插件](../../releases/download/v0.2.0/LLM-for-Zotero-3.9.16.20261120.2.xpi)。在 Zotero 打开 **工具 → 插件**，从齿轮菜单选择从文件安装并选中 XPI。它与原版使用同一个插件标识，安装会替换原版。安装后可以将这个插件的自动更新设为关闭，防止上游更新覆盖本项目的改动。

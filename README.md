@@ -5,7 +5,16 @@
 <a name="chinese"></a>
 ## 中文
 
-**最新版 [v0.2.1](../../releases/tag/v0.2.1)** 将 ChatGPT 回复里的 SVG 图表卡片转为 PNG，按正文原顺序显示在 Zotero 侧栏。支持 HTML 快照阅读。
+### [v0.3.0-beta.1 预览版下载](https://github.com/HUANGWennan/zotero-ai-reading-bridge/releases/tag/v0.3.0-beta.1)
+
+将预览版 XPI 与下方的浏览器扩展 0.0.19.14 配套使用，跳过稳定版安装步骤。提问时传送当前页图像和选中文字，省去整页 OCR 或提取文本。首次仍可能上传整篇 PDF。只使用获准分享的材料。
+
+手动载入历史会话后会检查会话地址与编号。ChatGPT 模式下本地保存最近 1000 条 PDF 记录（会话编号、文件名、SHA-256 和判断依据）。同一会话优先比对内容哈希。若旧会话没有回执，会参考论文标题与附件名，文件同名时可能误判。需要时用新会话重新发送。模拟测试覆盖超时、附件失败、改名、内容变更及会话不匹配。尚未完成真实网页端联调。
+
+下文介绍稳定版，网页快照章节的构建命令生成当前预览版。
+
+
+**稳定版 [v0.2.1](../../releases/tag/v0.2.1)** 将 ChatGPT 回复里的 SVG 图表卡片转为 PNG，按正文原顺序显示在 Zotero 侧栏。支持 HTML 快照阅读。
 
 在 Zotero 里读 PDF 时，点击阅读器的 **AI** 按钮即可把问题发给浏览器中的 ChatGPT。插件会附上当前页图像，并在可提取时补上页内文字和选中的段落。每篇 PDF 首次绑定到一个会话时会上传全文。同一会话中继续阅读同一份 PDF 时，通常只需发送当前页和问题。切换论文或主动开启新会话时，会重新发送 PDF。
 
@@ -53,7 +62,22 @@ Zotero 的构建产物在 `llm-for-zotero/.scaffold/build/llm-for-zotero.xpi`。
 <a name="english"></a>
 ## English
 
-**Latest release: [v0.2.1](../../releases/tag/v0.2.1).** ChatGPT SVG chart cards are rendered as PNG in their original positions in the Zotero sidebar. HTML snapshots are supported.
+### [v0.3.0-beta.1 preview](https://github.com/HUANGWennan/zotero-ai-reading-bridge/releases/tag/v0.3.0-beta.1)
+
+Install the preview XPI instead of the stable XPI below and use browser extension 0.0.19.14. Sends a screenshot and selection without extracted page text. Full PDFs can still be uploaded. Check sharing permissions first. ChatGPT history routing checks the conversation ID and URL. Up to 1,000 local receipts store chat ID, filename, digest and match source. Older history can fall back to title and filename matching, which may miss same-name revisions. Start a new chat to resend. Tested with simulated delivery, not a live browser.
+
+Build and test with Node 24 and Python 3 in a fresh checkout.
+
+```sh
+python3 tools/build-preview.py preview.xpi
+unzip -p preview.xpi content/scripts/llmforzotero.js > preview.js
+node tools/test-pdf.cjs preview.js
+```
+
+The remaining installation notes describe the stable release.
+
+
+**Stable release: [v0.2.1](../../releases/tag/v0.2.1).** ChatGPT SVG chart cards are rendered as PNG in their original positions in the Zotero sidebar. HTML snapshots are supported.
 
 Press **AI** in Zotero's PDF reader to send a question to ChatGPT in your browser. The bridge attaches a page image, extractable page text, and any selected passage. It sends the full PDF the first time a paper is bound to a conversation. Follow-ups in the same conversation usually need only the current page and question; changing papers or starting a new conversation sends the full PDF again.
 

@@ -5,9 +5,11 @@
 <a name="chinese"></a>
 ## 中文
 
-### [v0.3.0-beta.1 预览版下载](https://github.com/HUANGWennan/zotero-ai-reading-bridge/releases/tag/v0.3.0-beta.1)
+### [v0.3.0-beta.2 预览版下载](https://github.com/HUANGWennan/zotero-ai-reading-bridge/releases/tag/v0.3.0-beta.2)
 
-将预览版 XPI 与下方的浏览器扩展 0.0.19.14 配套使用，跳过稳定版安装步骤。提问时传送当前页图像和选中文字，省去整页 OCR 或提取文本。首次仍可能上传整篇 PDF。只使用获准分享的材料。
+支持按标签页恢复历史、并发提问和加载时暂存输入。同一会话按顺序发送。Chat 与 Work 分开保存会话，模型和推理强度受网页实际选项限制。页面布局变化可能导致发送中止。请勿与他人共用浏览器配置。
+
+将本次发布的 XPI 与同一版本附件中的 Sync-for-Zotero-0.0.19.25.zip 配套使用（解压后加载 extension 目录），跳过稳定版安装步骤。提问时传送当前页图像和选中文字，省去整页 OCR 或提取文本。首次仍可能上传整篇 PDF。只使用获准分享的材料。
 
 手动载入历史会话后会检查会话地址与编号。ChatGPT 模式下本地保存最近 1000 条 PDF 记录（会话编号、文件名、SHA-256 和判断依据）。同一会话优先比对内容哈希。若旧会话没有回执，会参考论文标题与附件名，文件同名时可能误判。需要时用新会话重新发送。模拟测试覆盖超时、附件失败、改名、内容变更及会话不匹配。尚未完成真实网页端联调。
 
@@ -62,9 +64,9 @@ Zotero 的构建产物在 `llm-for-zotero/.scaffold/build/llm-for-zotero.xpi`。
 <a name="english"></a>
 ## English
 
-### [v0.3.0-beta.1 preview](https://github.com/HUANGWennan/zotero-ai-reading-bridge/releases/tag/v0.3.0-beta.1)
+### [v0.3.0-beta.2 preview](https://github.com/HUANGWennan/zotero-ai-reading-bridge/releases/tag/v0.3.0-beta.2)
 
-Install the preview XPI instead of the stable XPI below and use browser extension 0.0.19.14. Sends a screenshot and selection without extracted page text. Full PDFs can still be uploaded. Check sharing permissions first. ChatGPT history routing checks the conversation ID and URL. Up to 1,000 local receipts store chat ID, filename, digest and match source. Older history can fall back to title and filename matching, which may miss same-name revisions. Start a new chat to resend. Tested with simulated delivery, not a live browser.
+Install both preview assets together. Extract Sync-for-Zotero-0.0.19.25.zip and load its extension folder. Supports concurrent tabs, ordered sends per conversation, input buffering during history restore and separate Chat/Work histories. Model and effort availability depend on the web UI. Sends a screenshot and selection without extracted page text. Full PDFs can still be uploaded. Check sharing permissions first. ChatGPT history routing checks the conversation ID and URL. Up to 1,000 local receipts store chat ID, filename, digest and match source. Older history can fall back to title and filename matching, which may miss same-name revisions. Start a new chat to resend. Tested with simulated delivery, not a live browser.
 
 Build and test with Node 24 and Python 3 in a fresh checkout.
 
@@ -72,6 +74,11 @@ Build and test with Node 24 and Python 3 in a fresh checkout.
 python3 tools/build-preview.py preview.xpi
 unzip -p preview.xpi content/scripts/llmforzotero.js > preview.js
 node tools/test-pdf.cjs preview.js
+# With the matching extension release ZIP in the current directory
+unzip Sync-for-Zotero-0.0.19.25.zip -d checks
+cp preview.js checks/addon.js
+cp tools/m*.cjs checks/
+(cd checks && node mhistory.cjs && node mswitch.cjs && node mrelay.cjs)
 ```
 
 The remaining installation notes describe the stable release.

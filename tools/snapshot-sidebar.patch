@@ -5,11 +5,32 @@
    var init_package = __esm({
      "package.json"() {
 -      version2 = "3.9.16.20261108";
-+      version2 = "3.9.16.20261128.1";
++      version2 = "3.9.16.20261214.6";
        config = {
          addonName: "llm-for-zotero",
          addonID: "zotero-llm@github.com.yilewang",
-@@ -254797,6 +254797,247 @@
+@@ -220674,9 +220674,10 @@
+     composeArea.appendChild(queueBar);
+     const inputBox = createElement(doc, "textarea", "llm-input", {
+       id: "llm-input",
+-      placeholder: hasItem ? isGlobalMode ? t("Ask anything... Type / for actions, @ to add papers") : t("Ask about this paper... Type / for actions, @ to add papers") : t("Open a PDF first"),
++      placeholder: activeNoteSession?.noteId ? "询问当前笔记，可先选中段落或公式…" : hasItem ? isGlobalMode ? t("Ask anything... Type / for actions, @ to add papers") : t("Ask about this paper... Type / for actions, @ to add papers") : t("Open a PDF first"),
+       disabled: !hasItem
+     });
++    rbModelUI(doc,composeArea);
+     inputBox.rows = 1;
+     if (isStandaloneBody) {
+       const inputResizeWrap = createElement(
+@@ -221958,7 +221959,7 @@
+     syncRegisteredBody = callback;
+   }
+   function buildQueuedFollowUpThreadKey(params) {
+-    if (params.webChatActive) return null;
++    // Web chat uses the same per-conversation follow-up queue.
+     const rawKey = Number(params.conversationKey);
+     if (!Number.isFinite(rawKey) || rawKey <= 0) return null;
+     const system = params.conversationSystem || "upstream";
+@@ -254797,6 +254798,247 @@
    });
  
    // src/webchat/readingContext.ts
@@ -257,7 +278,7 @@
    function currentPageNumber(app) {
      const value = Number(app?.pdfViewer?.currentPageNumber || app?.page);
      if (!Number.isSafeInteger(value) || value < 1) {
-@@ -254813,24 +255054,17 @@
+@@ -254813,24 +255055,17 @@
        return value;
      }
    }
@@ -278,16 +299,25 @@
      const attachment = Zotero.Items.get(attachmentId);
 -    if (!attachment?.isAttachment?.() || attachment.attachmentContentType !== "application/pdf") {
 -      return null;
+-    }
 +    if (!attachment?.isAttachment?.() || attachment.deleted) return null;
 +    if (["text/html", "application/xhtml+xml"].includes(attachment.attachmentContentType) ||
 +        /\.x?html?$/i.test(attachment.attachmentFilename || "")) {
 +      return captureHtmlSnapshot(reader, attachment);
-     }
++    }
 +    if (attachment.attachmentContentType !== "application/pdf") return null;
      const app = getPdfViewerApplication2(reader);
      if (!app?.pdfDocument) {
        throw new Error(
-@@ -254855,7 +255089,6 @@
+@@ -254848,14 +255083,13 @@
+     ];
+     const paperIdentity2 = `${attachment.libraryID}:${attachment.key}:${fingerprints.join(":")}`;
+     const assertCurrent = () => {
+-      if (getActiveReaderForSelectedTab() !== reader || currentPageNumber(app) !== pageNumber) {
++      if (attachment.deleted || unwrapPdfObject(app.pdfDocument)!==pdfDocument || currentPageNumber(app) !== pageNumber) {
+         throw new Error(
+           "The Zotero paper or page changed while preparing this question. Please send it again on the page you want to discuss."
+         );
        }
      };
      const selected = getFirstSelectionFromReader(reader, (text11) => text11.trim());
@@ -295,7 +325,7 @@
      const image = await captureCurrentPdfPage(reader, pageNumber);
      if (!image) {
        throw new Error(
-@@ -254879,10 +255112,8 @@
+@@ -254879,10 +255113,8 @@
          "[Current Zotero reading context, captured when this question was sent]",
          `Paper: ${title}`,
          `PDF page: ${pageNumber} of ${pdfDocument.numPages}; displayed page label: ${label}.`,
@@ -307,7 +337,7 @@
          "[End of reading context]"
        ].filter(Boolean).join("\n\n")
      };
-@@ -254922,6 +255153,7 @@
+@@ -254922,6 +255154,7 @@
      );
    }
    var BINDINGS_PREF;
@@ -315,7 +345,182 @@
    var init_readingContext = __esm({
      "src/webchat/readingContext.ts"() {
        "use strict";
-@@ -256765,7 +256997,7 @@
+@@ -254978,9 +255211,56 @@
+     }
+     return ep[STORAGE_KEY];
+   }
+-  function S3() {
+-    return _store().state;
+-  }
++  // Endpoint handlers and state transitions are synchronous. Async callers
++  // must reselect their own state on every poll, never across an await.
++  const rbJobs=new Map();
++  let rbSeq=Date.now();
++  let rbSelected=null;
++  function S3(){return rbSelected || _store().state}
++  function rbIn(job,fn){
++    const previous=rbSelected;
++    try{rbSelected=job;return fn()}finally{rbSelected=previous}
++  }
++  function rbBusy(j){return j.status==="pending"||j.status==="running"}
++  function rbSubmit(opts,signal){
++    if(opts.target!=="chatgpt")return relaySubmitQuery(opts);
++    const base=_store().state;
++    const job={...base,query:{seq:rbSeq},status:"idle",active_attempt:0,
++      remote_chat_url:opts.expected_chat_url||null,remote_chat_id:opts.expected_chat_id||null,
++      turn_status:null,pendingCommand:null,stopRequested:false,stopRequestedSeq:0,stopRequestedAttempt:0};
++    if(!opts.expected_chat_url&&!opts.expected_chat_id)opts.force_new_chat=true;
++    const result=rbIn(job,()=>relaySubmitQuery(opts));
++    if(!result.ok)return result;
++    rbSeq=result.seq;
++    job.query.rbParallel=true;
++    rbJobs.set(result.seq,job);
++    if(base.pendingCommand?.type==="NEW_CHAT")base.pendingCommand=null;
++    const stop=()=>{if(rbBusy(job))rbIn(job,relayRequestStop)};
++    signal?.addEventListener?.("abort",stop,{once:true});
++    job.rbCleanup=()=>signal?.removeEventListener?.("abort",stop);
++    return result;
++  }
++  function rbFinish(seq){
++    const j=rbJobs.get(seq);
++    if(!j)return;
++    j.rbCleanup?.();
++    if(rbBusy(j))rbIn(j,relayRequestStop);
++    j.query.pdf_base64=j.query.images=j.query.prompt=null;
++    if(j.stopRequested) setTimeout(()=>rbJobs.delete(seq),15000);
++    else rbJobs.delete(seq);
++  }
++  function rbNext(){
++    const locked=new Set();
++    for(const j of rbJobs.values()){
++      rbIn(j,()=>{expireStaleClaimIfNeeded();expireRunningPipelineIfNeeded()});
++      if(!rbBusy(j))continue;
++      const id=j.query.expected_chat_id || j.remote_chat_id;
++      if(j.status==="pending"&&(!id||!locked.has(id)))return j;
++      if(id)locked.add(id);
++    }
++    return null;
++  }
++
+   function getMirroredHistory() {
+     return _store().mirroredHistory;
+   }
+@@ -255624,6 +255904,9 @@
+       supportedDataTypes = ["application/json"];
+       init = async (opts) => {
+         try {
++          const seq=opts.data ? Number(parseBody2(opts.data)?.seq) : 0;
++          const job=seq && rbJobs.get(seq);
++          if(job)return rbIn(job,()=>handler2(opts));
+           return await handler2(opts);
+         } catch (err2) {
+           const msg = err2 instanceof Error ? err2.message : String(err2);
+@@ -256100,6 +256383,8 @@
+         return jsonReply({ ok: true, seq: S3().query.seq });
+       });
+       PollQueryEndpoint = createEndpoint(["GET"], () => {
++        const next=rbNext();
++        if(next){_store().lastExtensionContact=Date.now();return jsonReply({status:"pending",query:{seq:next.query.seq}})}
+         _store().lastExtensionContact = Date.now();
+         expireStaleClaimIfNeeded();
+         if (S3().status === "pending") {
+@@ -256184,7 +256469,11 @@
+         resetPerTurnTracking();
+         return jsonReply({ ok: true, query: copyQueryState() });
+       });
+-      PollResponseEndpoint = createEndpoint(["GET"], () => {
++      PollResponseEndpoint = createEndpoint(["GET","POST"], (opts) => {
++        if(!rbSelected && !opts.data?.seq){
++          const active=[...rbJobs.values()].find(rbBusy);
++          if(active)return jsonReply(rbIn(active,relayPollResponse));
++        }
+         expireStaleClaimIfNeeded();
+         expireRunningPipelineIfNeeded();
+         return jsonReply({
+@@ -256314,6 +256603,9 @@
+         if (isAttemptBound && S3().status !== "running") {
+           return jsonReply({ ok: false, reason: "attempt_not_running" });
+         }
++        if (!isAttemptBound && S3().status==="running" && S3().last_diagnostic?.userTurnMatched && S3().query.prompt?.startsWith("[Current Zotero note]")) {
++          return jsonReply({ok:true,ignored:"unbound navigation during note reply"});
++        }
+         const activityBefore = JSON.stringify([
+           S3().remote_chat_url,
+           S3().remote_chat_id,
+@@ -256366,6 +256658,13 @@
+         }
+         if (S3().status !== "running") {
+           return jsonReply({ ok: false, reason: "attempt_not_running" });
++        }
++        if(rbSelected && !body.error){
++          const expected=S3().query.expected_chat_id;
++          const actual=getWebChatConversationId(body.remote_chat_url||S3().remote_chat_url,"chatgpt");
++          if(expected && (actual && actual!==expected || body.remote_chat_id && body.remote_chat_id!==expected) ||
++            actual && body.remote_chat_id && actual!==body.remote_chat_id)
++            return jsonReply({error:"Unexpected conversation ID"},409);
+         }
+         const terminalDiagnostic = normalizeTurnDiagnostic(body, S3().last_diagnostic);
+         const contractError = validateTerminalDeliveryContract(
+@@ -256438,7 +256737,8 @@
+       });
+       DebugEndpoint = createEndpoint(["GET"], () => {
+         return jsonReply({
+-          status: S3().status,
++          status: [...rbJobs.values()].find(rbBusy)?.status || S3().status,
++          parallel_version:2,active_count:[...rbJobs.values()].filter(rbBusy).length,
+           extension_supported_delivery_contracts: relayGetExtensionStatus()?.supportedDeliveryContracts || []
+         });
+       });
+@@ -256454,6 +256754,10 @@
+         return jsonReply({ command: null, active_target: S3().active_target || null });
+       });
+       PollStopEndpoint = createEndpoint(["GET"], () => {
++        for(const j of rbJobs.values())if(j.stopRequested){
++          j.stopRequested=false;
++          return jsonReply({stop:true,seq:j.stopRequestedSeq,attempt:j.stopRequestedAttempt});
++        }
+         const requested = S3().stopRequested;
+         const seq = S3().stopRequestedSeq;
+         const attempt = S3().stopRequestedAttempt;
+@@ -256525,6 +256829,7 @@
+               409
+             );
+           }
++          if(S3().status==="running" && S3().last_diagnostic?.userTurnMatched && S3().query.prompt?.startsWith("[Current Zotero note]")) return jsonReply({ok:true});
+           S3().remote_chat_url = chatUrl;
+           S3().remote_chat_id = deriveRemoteChatIdFromUrl(chatUrl);
+           if (!S3().turn_status) {
+@@ -256570,6 +256875,11 @@
+       });
+       ExtensionStatusEndpoint = createEndpoint(["POST"], (opts) => {
+         const body = parseBody2(opts.data);
++        if(Array.isArray(body.rbModels)&&body.rbModels.length>1&&body.rbModels.length<60&&
++           body.rbModels.every(n=>typeof n==="string"&&/^(default|GPT-[\w. -]{1,48})$/.test(n))){
++          const raw=JSON.stringify(body.rbModels);
++          if(Zotero.Prefs.get(rbModelKey+".list",true)!==raw)Zotero.Prefs.set(rbModelKey+".list",raw,true);
++        }
+         _store().extensionStatus = {
+           chatTabAlive: !!body.chatTabAlive,
+           chatUrl: body.chatUrl || null,
+@@ -256693,7 +257003,7 @@
+   }
+   async function submitQuery(_host, prompt, pdfBase64, pdfFilename, signal, images, chatgptMode, forceNewChat, target, expectedChatUrl, expectedChatId) {
+     if (signal?.aborted) throw createAbortError3();
+-    const result = relaySubmitQuery({
++    const result = rbSubmit({
+       prompt,
+       pdf_base64: pdfBase64,
+       pdf_filename: pdfFilename,
+@@ -256704,7 +257014,7 @@
+       ...expectedChatId !== void 0 ? { expected_chat_id: expectedChatId } : {},
+       force_new_chat: forceNewChat === true,
+       delivery_contract_version: ATTACHMENT_DELIVERY_CONTRACT_VERSION
+-    });
++    },signal);
+     if (!result.ok) {
+       if (result.error === "pipeline_busy") {
+         throw new Error(
+@@ -256765,7 +257075,7 @@
        state2.remoteChatUrl
      );
    }
@@ -324,15 +529,18 @@
      let lastAnswerText = "";
      let lastThinkingText = "";
      let lastAnswerAnchorId = null;
-@@ -256857,6 +257089,7 @@
+@@ -256855,8 +257165,9 @@
+     };
+     while (Date.now() - startTime < TIMEOUT_MS4) {
        if (signal?.aborted) throw createAbortError3();
-       const data = relayPollResponse();
+-      const data = relayPollResponse();
++      const data = rbIn(rbJobs.get(seq),relayPollResponse);
        if (data.current_seq === seq) {
 +        checkDelivery?.(data);
          if (typeof data.partial_text === "string" || (data.answer_revision || 0) > lastAnswerRevision) {
            emitAnswerSnapshot(
              data.partial_text,
-@@ -257093,6 +257326,7 @@
+@@ -257093,6 +257404,7 @@
      });
      return {
        messages: scraped.map((message) => ({
@@ -340,7 +548,7 @@
          speaker: message.speaker,
          text: message.text || "",
          kind: message.kind,
-@@ -257165,6 +257399,7 @@
+@@ -257165,6 +257477,7 @@
        speaker: m2.role === "user" ? "user" : "assistant",
        text: m2.text || "",
        kind: m2.role === "user" ? "user" : "bot",
@@ -348,7 +556,16 @@
        thinking: m2.thinking
      };
    }
-@@ -257278,7 +257513,55 @@
+@@ -257195,7 +257508,7 @@
+     "src/webchat/client.ts"() {
+       "use strict";
+       init_relayServer();
+-      POLL_INTERVAL_MS = 500;
++      POLL_INTERVAL_MS = 200;
+       REMOTE_READY_POLL_INTERVAL_MS = 250;
+       REMOTE_READY_TIMEOUT_MS = 3e4;
+       DEEPSEEK_SCRAPE_TIMEOUT_MS = 45e3;
+@@ -257278,6 +257591,284 @@
    }
    function extractFilename(path3) {
      return path3.split(/[\\/]/).pop() || "document.pdf";
@@ -369,7 +586,7 @@
 +    const win = Zotero.getMainWindow();
 +    const digest = await win.crypto.subtle.digest("SHA-256", new win.Uint8Array(bytes));
 +    return Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2,"0")).join("");
-   }
++  }
 +  function pdfNameKey(name) {
 +    return String(name || "").normalize("NFC").trim().toLowerCase();
 +  }
@@ -391,6 +608,236 @@
 +    return d?.userTurnMatched === true && d.attachmentContractVerified === true &&
 +      d.submittedAttachmentVerified === true && d.submittedPdfCount === 1;
 +  }
++  const rbPref = "extensions.zotero.llmforzotero.webchatReadingBindings";
++  const rbTabs = new Map(), rbCache = new Map();
++  const rbModelKey="extensions.llmforzotero.readingModels.v1";
++  const rbModelChoices=new Map(),rbEfforts=new Map(),rbEffortKey=rbModelKey+".effort";
++  const rbSurfaceKey=rbModelKey+".surface", rbSurfaces=new Map();
++  function rbSurfaceValue(root){
++    const base=rbBaseScope(root);
++    if(!base)return root?.querySelector?.(".rb-surface")?.value||"chat";
++    if(!rbSurfaces.has(base.slot)){
++      const stored=rbRead(rbSurfaceKey)[base.stable];
++      rbSurfaces.set(base.slot,stored==="work"||(!stored&&rbGet(base))?"work":"chat");
++    }
++    return rbSurfaces.get(base.slot);
++  }
++  function rbScope(root){
++    const base=rbBaseScope(root);
++    if(!base||rbSurfaceValue(root)==="work")return base;
++    return {slot:"chat/"+base.slot,stable:"chat/"+base.stable};
++  }
++  function rbEffortValue(root){
++    const scope=rbBaseScope(root);
++    return scope?(rbEfforts.get(scope.slot)??rbRead(rbEffortKey)[scope.stable]??"medium"):(root?.querySelector(".rb-effort")?.value||"");
++  }
++  function rbSelection(root){
++    const surface=rbSurfaceValue(root);
++    if(surface==="chat")return {surface};
++    const model=rbModelValue(root), effort=rbEffortValue(root);
++    return {surface,model,effort:effort&&(/^p[0-4]$/.test(effort)===(model==="default"))?effort:""};
++  }
++  function rbModelValue(root){
++    const scope=rbBaseScope(root);
++    return scope?(rbModelChoices.get(scope.slot)??rbRead(rbModelKey)[scope.stable]??"GPT-6.3 Astra"):root?.querySelector(".rb-model")?.value??"";
++  }
++  function rbModelUI(doc,box){
++    const ns="http://www.w3.org/1999/xhtml";
++    const bar=doc.createElementNS(ns,"div"), select=doc.createElementNS(ns,"select");
++    bar.className="rb-model-bar";
++    bar.style.cssText="display:none;flex-wrap:wrap;align-items:center;gap:7px;padding:3px 5px;font-size:12px";
++    const group=title=>{
++      const g=doc.createElementNS(ns,"label");g.style.cssText="display:flex;gap:5px;align-items:center;white-space:nowrap;max-width:100%";
++      g.appendChild(doc.createTextNode(title));bar.appendChild(g);return g;
++    };
++    const surface=doc.createElementNS(ns,"select");
++    surface.className="rb-surface";surface.title="Chat 自动使用最高档，Work 可指定模型和强度";
++    for(const [key,text] of [["chat","Chat"],["work","Work"]]){
++      const op=doc.createElementNS(ns,"option");op.value=key;op.textContent=text;surface.appendChild(op);
++    }
++    group("模式").appendChild(surface);
++    const hint=doc.createElementNS(ns,"span");hint.textContent="自动最高";hint.style.opacity=".76";bar.appendChild(hint);
++    const modelGroup=group("模型");
++    select.className="rb-model";select.title="选择本标签页的 ChatGPT 模型";
++    select.style.cssText="font:inherit;color:inherit;background-color:transparent;border:1px solid #8887;border-radius:7px;padding:3px 6px;max-width:85%;cursor:pointer";
++    surface.style.cssText=select.style.cssText;
++    modelGroup.appendChild(select);
++    const effort=doc.createElementNS(ns,"select");
++    effort.className="rb-effort";effort.title="选择本标签页的思考强度";effort.style.cssText=select.style.cssText;
++    const choices=()=>{
++      const saved=rbEffortValue(bar.closest("#llm-main"));
++      effort.replaceChildren();
++      const presets=[["p0","6 Luna · 高"],["p1","6.2 Sol · 轻度"],["p2","6.2 Sol · 中"],["p3","6.3 Astra · 轻度"],["p4","6.3 Astra · 中"]];
++      const basic=[["light","轻度"],["medium","中"],["high","高"],["xhigh","极高"],["max","最高"]];
++      for(const [key,title] of [["","跟随网页"],...(select.value==="default"?presets:basic)]){
++      const o=doc.createElementNS(ns,"option");o.value=key;o.textContent=title;effort.appendChild(o);
++    }
++      effort.value=[...effort.options].some(x=>x.value===saved)?saved:"";
++    };
++    group("思考强度").appendChild(effort);
++    effort.addEventListener("keydown",ev=>ev.stopPropagation());
++    effort.addEventListener("change",()=>{
++      const scope=rbBaseScope(bar.closest("#llm-main"));if(!scope)return;
++      const all=rbRead(rbEffortKey);
++      rbEfforts.set(scope.slot,effort.value);all[scope.stable]=effort.value;
++      Zotero.Prefs.set(rbEffortKey,JSON.stringify(all),true);
++    });
++    box.appendChild(bar);
++    function fill(value){
++      const names=rbRead(rbModelKey+".list");
++      const list=Array.isArray(names)&&names.length?names:["default","GPT-6.3 Astra","GPT-6.2 Astra","GPT-6.2 Sol","GPT-6.1 Sol","GPT-6.1 Terra","GPT-6 Astra","GPT-6 Sol","GPT-6 Luna","GPT-5.6 Sol","GPT-5.6 Terra","GPT-5.6 Luna"];
++      select.replaceChildren();
++      for(const key of new Set(["",...list,value])){
++        const o=doc.createElementNS(ns,"option");
++        o.value=key;o.textContent=!key?"跟随 ChatGPT 网页":key==="default"?"默认 · 推荐模型集":key+(list.includes(key)?"":"（待确认）");
++        select.appendChild(o);
++      }
++      select.value=value;
++    }
++    fill("");choices();
++    bar.rbSync=()=>{const root=bar.closest("#llm-main");surface.value=rbSurfaceValue(root);
++      const work=surface.value==="work";
++      hint.style.display=work?"none":"inline";
++      modelGroup.style.display=effort.parentNode.style.display=work?"flex":"none";
++      fill(rbModelValue(root));choices()};
++    surface.addEventListener("keydown",ev=>ev.stopPropagation());
++    surface.addEventListener("change",()=>{
++      const root=bar.closest("#llm-main"),base=rbBaseScope(root),value=surface.value;
++      if(!base){bar.rbSync();return}
++      const ev=new doc.defaultView.CustomEvent("rb-surface-change",{bubbles:true,cancelable:true,detail:value});
++      bar.dispatchEvent(ev);bar.rbSync();
++    });
++    select.addEventListener("mousedown",()=>bar.rbSync());
++    select.addEventListener("change",()=>{
++      const old=effort.value;
++      choices();
++      if(old!==effort.value)effort.dispatchEvent(new doc.defaultView.Event("change"));
++      const scope=rbBaseScope(bar.closest("#llm-main"));
++      if(!scope)return;
++      const all=rbRead(rbModelKey);
++      rbModelChoices.set(scope.slot,select.value);
++      all[scope.stable]=select.value;
++      Zotero.Prefs.set(rbModelKey,JSON.stringify(all),true);
++    });
++    select.addEventListener("keydown",ev=>ev.stopPropagation());
++  }
++  function rbBaseScope(root) {
++    try {
++      const d=root.dataset, n=Number(d.noteId), w=Zotero.getMainWindow();
++      const tab=w.Zotero_Tabs.selectedID;
++      const reader=!n && Zotero.Reader.getByTabID(tab);
++      const id=n || Number(reader?.itemID || reader?._item?.id);
++      if(!id)return null;
++      const x=Zotero.Items.get(id);
++      if(!x || x.deleted || (n ? !x.isNote() : !x.isAttachment() ||
++        ![x.id,x.parentID].includes(Number(d.basePaperItemId))))return null;
++      const stable=(n?"note:":"file:")+x.libraryID+":"+x.key;
++      return {stable,slot:stable+"/"+tab};
++    } catch {return null}
++  }
++  function rbRead(k){
++    try{return JSON.parse(Zotero.Prefs.get(k,true)||"{}")||{}}catch{return {}}
++  }
++  function rbValid(a){
++    return !!(a?.id && a.url && /^https:\/\//.test(a.url) &&
++      getWebChatConversationId(a.url)===a.id && getWebChatTargetByUrl(a.url)?.modelName===a.model);
++  }
++  function rbGet(s){
++    if(!s)return null;
++    if(rbTabs.has(s.slot))return rbTabs.get(s.slot);
++    let a=rbRead(rbPref+".lastTab")[s.stable];
++    if(a===undefined){
++      const b=Object.values(rbRead(rbPref)).reverse().find(v=>v?.paperIdentity===s.stable ||
++        (s.stable.startsWith("file:") && v?.paperIdentity?.startsWith(s.stable.slice(5)+":")));
++      if(b)a={url:b.chatUrl,id:b.chatId,model:getWebChatTargetByUrl(b.chatUrl)?.modelName};
++    }
++    a=rbValid(a)?a:null;
++    rbTabs.set(s.slot,a);
++    return a;
++  }
++  function rbSave(s,a,h){
++    if(!s || (a && !rbValid(a)))return;
++    rbTabs.set(s.slot,a);
++    if(a && h?.length){
++      rbCache.delete(s.slot);
++      rbCache.set(s.slot,{id:a.id,h});
++      if(rbCache.size>12)rbCache.delete(rbCache.keys().next().value);
++    }else rbCache.delete(s.slot);
++    try{
++      const k=rbPref+".lastTab", all=rbRead(k);
++      delete all[s.stable];all[s.stable]=a;
++      Zotero.Prefs.set(k,JSON.stringify(Object.fromEntries(Object.entries(all).slice(-300))),true);
++    }catch(e){appLogger.warn("Reading tab preference",e)}
++  }
++  function rbMessage(m,a){
++    const bot=m.kind==="bot";
++    return {role:bot?"assistant":"user",text:m.text||"",timestamp:Date.now(),
++      modelName:bot?a.model:undefined,modelProviderLabel:bot?"WebChat":undefined,
++      reasoningDetails:m.thinking||undefined,pdfHistoryNames:m.attachments||[],
++      webchatChatUrl:bot?a.url:undefined,webchatChatId:bot?a.id:undefined,manualWebChatTarget:a};
++  }
++  function rbLoading(a){
++    const marker=rbMessage({kind:"bot",text:"正在加载历史消息，可以直接提问。"},a);
++    marker.rbPending=true;
++    return marker;
++  }
++  function rbMergeHistory(k,s,a,h,marker,rows){
++    if(chatHistory.get(k)!==h || h[0]!==marker || !marker.rbPending ||
++       (s && rbGet(s)?.id!==a.id))return false;
++    const local=h.slice(1);
++    const prior=rows.map(m=>rbMessage(m,a));
++    // A late page snapshot can already include our new turn. Only trim an
++    // overlapping suffix; never replace a live local message or stream.
++    const norm=t=>String(t||"").replace(/[\s\u200b]+/g," ").trim();
++    const own=local.filter(m=>m.role==="user");
++    const remote=prior.map((m,i)=>({m,i})).filter(x=>x.m.role==="user");
++    for(let n=Math.min(own.length,remote.length);n>0;n--){
++      const tail=remote.slice(-n);
++      if(tail.every(({m},i)=>{
++        const text=norm(m.text),q=norm(own[i].text);
++        if(!q || !(text===q || text.endsWith("User question: "+q)))return false;
++        const reply=local[local.indexOf(own[i])+1];
++        return !!(reply?.webchatChatId===a.id || reply?.rbDelivered || reply?.webchatRunState==="done");
++      })){
++        prior.splice(tail[0].i);break;
++      }
++    }
++    if(prior.length || local.length){
++      h.splice(0,1,...prior);
++      if(s)rbSave(s,a,h);
++    }else{
++      marker.rbPending=false;
++      marker.text="历史消息暂时未加载，仍可在这个对话中提问。";
++    }
++    return true;
++  }
++  async function rbImportChat(deps,item,key,scope,a,host){
++    if(!rbValid(a))return deps.setStatusMessage?.("无法确认所选对话地址，请重新选择。","error");
++    if(isRequestPending(key))return deps.setStatusMessage?.("当前问题正在发送，请等回答结束后再切换对话。","sending");
++    const marker=rbLoading(a), h=[marker];
++    deps.clearNextWebChatNewChatIntent();
++    clearWebChatConversationForceNewChat(key);
++    deps.setConversationHistory(key,h);
++    rbSave(scope,a,null);
++    deps.refreshChatPreservingScroll();
++    deps.setStatusMessage?.("已连接所选对话，可以提问。","ready");
++    let rows=[];
++    try{
++      init_client();init_relayServer();
++      rows=await navigateAndScrape(host,a.url,a.id,relaySetCommand,relayUpdateTurnState);
++    }catch(err){deps.log("[webchat] Import history failed",err)}
++    if(!rbMergeHistory(key,scope,a,h,marker,rows))return;
++    if(!deps.isWebChatMode() || !deps.getItem() || deps.getConversationKey(deps.getItem())!==key ||
++       scope && rbScope(deps.body.querySelector("#llm-main"))?.slot!==scope.slot)return;
++    if(!isRequestPending(key) && h.length===rows.length && rows.length){
++      const last=rows.slice().reverse().find(m=>m.kind==="bot");
++      deps.setSelectedReasoningLevel?.(item.id,last?.thinking?"high":"none");
++      deps.setSelectedReasoningProvider?.(item.id,"unsupported");
++      deps.updateReasoningButton?.();
++      deps.setStatusMessage?.("历史消息已加载","ready");
++    }
++    deps.refreshChatPreservingScroll();
++  }
 +  function manualReadingRoute(history, model, target, force, explicit) {
 +    if (force || target !== "chatgpt") return null;
 +    const selected = history.slice().reverse().find(m => m.manualWebChatTarget?.model === model)?.manualWebChatTarget;
@@ -400,11 +847,10 @@
 +      throw new Error("所选历史对话地址与编号不一致，请重新载入。未发送。");
 +    }
 +    return selected;
-+  }
+   }
    function selectWebChatExpectedConversation(input) {
      if (input.explicitUrl || input.explicitId) {
-       return {
-@@ -257307,31 +257590,44 @@
+@@ -257307,31 +257898,46 @@
        onAnswerSnapshot,
        onThinkingSnapshot
      } = opts;
@@ -413,7 +859,9 @@
 -    const binding = reading ? getReadingConversationBinding(bindingScope) : null;
 -    const reuseReadingConversation = Boolean(
 -      reading && !forceNewChat && readingBindingMatches(
-+    const context = await captureWebChatReadingContext();
++    const frozen=opts.rbFrozen && await opts.rbFrozen;
++    if(frozen?.error)throw new Error(frozen.error);
++    const context = frozen?.context || await captureWebChatReadingContext();
 +    const readingContext = context;
 +    const bindingScope = opts.item ? `${opts.item.libraryID}:${opts.item.key || opts.item.id}:${target || "chatgpt"}` : `library:${target || "chatgpt"}`;
 +    const manual = !forceNewChat && target === "chatgpt" ? opts.manualRoute : null;
@@ -469,12 +917,15 @@
        const pdfs = await resolveSelectedWebChatPdfBatch(resolvedContexts || []);
        if (pdfs.length !== 1) {
          throw new Error(
-@@ -257351,37 +257647,65 @@
+@@ -257351,37 +257957,67 @@
        if (bytes.byteLength < 5 || String.fromCharCode(...bytes.subarray(0, 5)) !== "%PDF-") {
          throw new Error("The selected WebChat file is not a valid PDF.");
        }
 -      pdfBase64 = bytesToBase642(bytes);
 -      pdfFilename = pdf.filename;
+-    }
+-    await waitForRemoteReadyIfNavigating(host2, signal);
+-    reading?.assertCurrent();
 +      if (trackPdf) {
 +        pdfHash = await pdfContentHash(bytes);
 +        pdfName = pdfNameKey(pdf.filename);
@@ -485,10 +936,9 @@
 +        pdfBase64 = bytesToBase642(bytes);
 +        pdfFilename = pdf.filename;
 +      }
-     }
-     await waitForRemoteReadyIfNavigating(host2, signal);
--    reading?.assertCurrent();
-+    context?.assertCurrent();
++    }
++    if(target!=="chatgpt")await waitForRemoteReadyIfNavigating(host2, signal);
++    if(!frozen)context?.assertCurrent();
 +    let activeChatUrl = resolvedChatUrl;
 +    let activeChatId = resolvedChatId;
 +    let activeForceNewChat = resolvedForceNewChat;
@@ -509,8 +959,17 @@
 +      activeChatUrl,
 +      activeChatId
      );
+-    const result = await pollForResponse(
+-      host2,
+-      seq,
+-      onAnswerSnapshot,
+-      onThinkingSnapshot,
+-      signal
+-    );
+-    if (reading && result.runState === "done" && result.remoteChatUrl) {
 +    let recorded = false;
 +    const checkDelivery = data => {
++      if(data.diagnostic?.userTurnMatched)opts.rbDelivered?.();
 +      if (!trackPdf || recorded || !attachPdf || !pdfSubmitted(data.diagnostic)) return;
 +      const chat = getWebChatConversationId(data.remote_chat_url, target);
 +      if (!chat || (data.remote_chat_id && data.remote_chat_id !== chat) ||
@@ -523,15 +982,10 @@
 +        opts.onPdfDelivered?.();
 +      } catch (err) { appLogger.warn("Could not save PDF receipt",err); }
 +    };
-     const result = await pollForResponse(
--      host2,
--      seq,
--      onAnswerSnapshot,
--      onThinkingSnapshot,
--      signal
-+      host2, seq, onAnswerSnapshot, onThinkingSnapshot, signal, checkDelivery
-     );
--    if (reading && result.runState === "done" && result.remoteChatUrl) {
++    let result;
++    try {
++      result=await pollForResponse(host2,seq,onAnswerSnapshot,onThinkingSnapshot,signal,checkDelivery);
++    }finally{rbFinish(seq)}
 +    if (manual && result.runState === "done" && (result.remoteChatId && result.remoteChatId !== manual.id ||
 +        result.remoteChatUrl && getWebChatConversationId(result.remoteChatUrl, target) !== manual.id)) {
 +      throw new Error("返回的聊天与所选历史对话不一致，未更新论文绑定。");
@@ -550,7 +1004,70 @@
          });
        } catch (error) {
          appLogger.warn(
-@@ -263658,12 +263982,17 @@
+@@ -259453,18 +260089,18 @@
+   function setRequestUIBusy(body, ui, conversationKey, statusText) {
+     withScrollGuard(ui.chatBox, conversationKey, () => {
+       if (ui.sendBtn) {
+-        ui.sendBtn.style.display = "none";
++        ui.sendBtn.style.display = isPanelWebChatMode(body) ? "" : "none";
+         ui.sendBtn.disabled = false;
+       }
+       if (ui.cancelBtn) ui.cancelBtn.style.display = "";
+-      if (ui.inputBox && isPanelWebChatMode(body)) ui.inputBox.disabled = true;
++      if (ui.inputBox && isPanelWebChatMode(body)) ui.inputBox.disabled = false;
+       if (ui.status) setStatus2(ui.status, statusText, "sending");
+     });
+   }
+   function notifyProviderDispatch(body, ui, item, ownershipLease, callback) {
+     const panelIsCurrent = (!ownershipLease || isPanelOperationLeaseCurrent(ownershipLease)) && requireCurrentPanelOwnership(body, item, "provider-dispatch");
+     if (panelIsCurrent && ui.inputBox) {
+-      ui.inputBox.disabled = isPanelWebChatMode(body);
++      ui.inputBox.disabled = false;
+     }
+     callback?.();
+     return true;
+@@ -263128,7 +263764,10 @@
+     const reuseAgentFallbackPlaceholder = effectiveRuntimeMode === "agent" && skipAgentDispatch;
+     const existingFallbackUser = reuseAgentFallbackPlaceholder && provisionalHistory.length >= 2 ? provisionalHistory[provisionalHistory.length - 2] : null;
+     const existingFallbackAssistant = reuseAgentFallbackPlaceholder && provisionalHistory.length >= 1 ? provisionalHistory[provisionalHistory.length - 1] : null;
++    const rbSendScope=opts.rbOrigin || rbScope(panelRoot);
++    const webNoteId=Number(panelRoot?.dataset.noteId||0);
+     const optimisticUserMessage = existingFallbackUser || {
++      webNoteId:panelRoot?.dataset.webchatMode==="true"?webNoteId:0,
+       role: "user",
+       text: shownQuestion,
+       timestamp: Date.now(),
+@@ -263433,6 +264072,7 @@
+       role: "user",
+       text: userMessageText,
+       timestamp: optimisticUserMessage.timestamp,
++      webNoteId:optimisticUserMessage.webNoteId,
+       runMode: effectiveRuntimeMode,
+       agentRunId: agentRunId || void 0,
+       selectedText: selectedTextForMessage || void 0,
+@@ -263635,7 +264275,7 @@
+           reportWebChatSendOutcome("cancelled");
+           return;
+         }
+-        const chatgptMode = void 0;
++        const chatgptMode = webchatTarget==="chatgpt" ? (opts.rbModel??rbSelection(panelRoot)) : null;
+         const { getRelayBaseUrl: getRelayBaseUrl2 } = await Promise.resolve().then(() => (init_relayServer(), relayServer_exports));
+         const expectedConversation = selectWebChatExpectedConversation2({
+           explicitUrl: opts.webchatExpectedChatUrl,
+@@ -263653,17 +264293,30 @@
+           reportWebChatSendOutcome("cancelled");
+           return;
+         }
++        const pinned=webchatTarget==="chatgpt" && opts.rbChosen?.model===effectiveRequestConfig.model &&
++          rbValid(opts.rbChosen) ? opts.rbChosen : null;
++        if(pinned && (rbGet(rbSendScope)?.id!==pinned.id ||
++          opts.webchatExpectedChatUrl && getWebChatConversationId(opts.webchatExpectedChatUrl,"chatgpt")!==pinned.id))
++          throw Error("所选对话已切换，问题未发送。");
+         const answer = await sendWebChatQuestion2({
++          noteId:webNoteId,rbFrozen:opts.rbFrozen,
++          rbDelivered:()=>{assistantMessage.rbDelivered=true},
++          localEditInstruction:shownQuestion,
+           item,
            question,
            host: getRelayBaseUrl2(),
            sendPdf: opts.webchatSendPdf === true,
@@ -558,17 +1075,96 @@
 +          loadedHistory: history,
 +          onPdfDelivered: opts.onPdfDelivered,
            pdfPaperContexts: normalizedWebChatPdfPaperContexts,
-           forceNewChat: opts.webchatForceNewChat === true,
+-          forceNewChat: opts.webchatForceNewChat === true,
++          forceNewChat: !pinned && opts.webchatForceNewChat === true,
            images: screenshotImagesForMessage.length > 0 ? screenshotImagesForMessage : void 0,
            chatgptMode,
            target: webchatTarget,
            ...expectedConversation,
-+          manualRoute: manualReadingRoute(history, effectiveRequestConfig.model, webchatTarget,
++          manualRoute: pinned || manualReadingRoute(history, effectiveRequestConfig.model, webchatTarget,
 +            opts.webchatForceNewChat === true, opts.webchatExpectedChatUrl),
            signal: getAbortController2(conversationKey)?.signal,
            onAnswerSnapshot: (text10, snapshot2) => {
              applyWebChatAnswerSnapshot(assistantMessage, text10, snapshot2);
-@@ -270101,9 +270430,10 @@
+@@ -263688,6 +264341,10 @@
+           assistantMessage.webchatChatUrl = answer.remoteChatUrl;
+         if (answer.remoteChatId)
+           assistantMessage.webchatChatId = answer.remoteChatId;
++        if(answer.runState==="done" && rbSendScope && chatHistory.get(conversationKey)===history){
++          const a={id:assistantMessage.webchatChatId,url:assistantMessage.webchatChatUrl,model:effectiveRequestConfig.model};
++          if(rbValid(a)){assistantMessage.manualWebChatTarget=a;rbSave(rbSendScope,a,history)}
++        }
+         assistantMessage.streaming = false;
+         refreshChatSafely();
+         await persistAssistantOnce();
+@@ -265047,7 +265704,15 @@
+           contextBadgesRow.appendChild(conversationsBar);
+           hasContextBadge = true;
+         }
+-        const paperContexts = getMessageDisplayPaperContexts(msg);
++        const paperContexts = msg.webNoteId ? [] : getMessageDisplayPaperContexts(msg);
++        if(msg.webNoteId){
++          const bar=doc.createElement("span");
++          bar.className="llm-user-papers-bar";
++          bar.append(createContextIcon(doc,"note","llm-user-papers-icon"),doc.createTextNode("笔记"));
++          bar.title=Zotero.Items.get(msg.webNoteId)?.getNoteTitle?.()||"笔记";
++          contextBadgesRow.appendChild(bar);
++          hasContextBadge=hasUserContext=true;
++        }
+         hasUserContext = hasUserContext || paperContexts.length > 0;
+         if (paperContexts.length) {
+           const displayPaperContexts = paperContexts.map(
+@@ -265921,6 +266586,8 @@
+           refreshBtn.textContent = "\u21BB";
+           refreshBtn.title = "Re-fetch this conversation from webchat";
+           refreshBtn.addEventListener("click", async () => {
++            const before=chatHistory.get(conversationKey),tail=before?.[before.length-1],size=before?.length;
++            if(isRequestPending(conversationKey))return;
+             refreshBtn.disabled = true;
+             try {
+               const { refreshCurrentConversation: refreshCurrentConversation2 } = await Promise.resolve().then(() => (init_client(), client_exports));
+@@ -265930,6 +266597,10 @@
+                 msg.webchatChatUrl || null,
+                 msg.webchatChatId || null
+               );
++              if(chatHistory.get(conversationKey)!==before || before?.length!==size ||
++                 before?.[size-1]!==tail || isRequestPending(conversationKey)){
++                refreshBtn.disabled=false;return;
++              }
+               if (scraped.length > 0 && !pendingDeletionStore.isConversationPendingDeletion(
+                 conversationKey
+               ) && !isConversationKeyRetiredInMemory(conversationKey)) {
+@@ -265941,6 +266612,12 @@
+                   modelProviderLabel: m2.kind === "bot" ? "WebChat" : void 0,
+                   reasoningDetails: m2.thinking || void 0
+                 }));
++                const a={url:msg.webchatChatUrl,id:msg.webchatChatId,model:msg.modelName};
++                if(rbValid(a)){
++                  refreshed.splice(0,refreshed.length,...scraped.map(m=>rbMessage(m,a)));
++                  const scope=rbScope(body.querySelector("#llm-main"));
++                  if(rbGet(scope)?.id===a.id)rbSave(scope,a,refreshed);
++                }
+                 chatHistory.set(conversationKey, refreshed);
+                 refreshConversationPanels(body, item);
+               } else {
+@@ -270010,6 +270687,16 @@
+       }
+       const requestIsActive = () => deps.isRequestOwner(request2.conversationKey, request2.requestId) && !request2.signal.aborted;
+       const panelSelectedProfile = deps.getSelectedProfile();
++      const rbPanel=deps.body.querySelector("#llm-main");
++      const originScope=panelSelectedProfile?.authMode==="webchat"?rbScope(rbPanel):null;
++      const rbModel=options?.rbModel??rbSelection(rbPanel);
++      const rbChosen=originScope && rbGet(originScope);
++      let frozenReading=options?.rbFrozen;
++      if(originScope && rawSubmittedText && !frozenReading){
++        init_readingContext();
++        frozenReading=captureWebChatReadingContext()
++          .then(context=>context?{context}:{error:"未能取得当前阅读内容，请重新提问。"},err=>({error:String(err)}));
++      }
+       const panel = {
+         isAgentMode: deps.isAgentMode(),
+         isGlobalMode: deps.isGlobalMode(),
+@@ -270101,9 +270788,10 @@
              mode: deps.resolvePaperContextNextSendMode(item.id, paperContext)
            })
          );
@@ -580,7 +1176,15 @@
            webChatPdfModeRestored = true;
            for (const { paperContext, mode } of webChatPdfModeSnapshot) {
              deps.setPaperModeOverride(item.id, paperContext, mode);
-@@ -270450,6 +270780,16 @@
+@@ -270409,6 +271097,7 @@
+         if (!requestIsActive()) return;
+         let webchatSendOutcome = null;
+         const sendTask = deps.sendQuestion({
++          rbFrozen:frozenReading,rbOrigin:originScope,rbChosen,rbModel,
+           body: deps.body,
+           item,
+           requestId: request2.requestId,
+@@ -270450,6 +271139,16 @@
            forcedSkillIds: forcedSkillIds.length ? forcedSkillIds : void 0,
            pdfUploadSystemMessages: pdfUploadSystemMessages.length ? pdfUploadSystemMessages : void 0,
            webchatSendPdf,
@@ -597,7 +1201,7 @@
            webchatPdfPaperContexts: activeWebChatPdfPaperContexts,
            webchatForceNewChat,
            onWebChatSendOutcome: (outcome) => {
-@@ -270475,7 +270815,7 @@
+@@ -270475,7 +271174,7 @@
          } catch (err2) {
            if (!providerDispatchStarted) restoreSubmittedInput();
            restoreWebChatPdfModeAfterUnverifiedSend();
@@ -606,7 +1210,7 @@
              deps.markWebChatForceNewChatIntent?.();
            }
            throw err2;
-@@ -270490,7 +270830,7 @@
+@@ -270490,7 +271189,7 @@
            if (!webchatSendSucceeded) {
              restoreWebChatPdfModeAfterUnverifiedSend();
            }
@@ -615,7 +1219,27 @@
              deps.markWebChatForceNewChatIntent?.();
            }
          }
-@@ -280895,10 +281235,13 @@
+@@ -280862,6 +281561,19 @@
+                   const key = getConversationKey(activeItem);
+                   const { getWebChatTargetByUrl: getWebChatTargetByUrl2 } = await Promise.resolve().then(() => (init_types2(), types_exports));
+                   const sessionTarget = getWebChatTargetByUrl2(session.chatUrl);
++                  if(sessionTarget?.id==="chatgpt"){
++                    if(cancelled || !isInWebChatMode || !activeItem || getConversationKey(activeItem)!==key)return;
++                    return rbImportChat({
++                      body:contentArea,getItem:()=>activeItem,getConversationKey,
++                      isWebChatMode:()=>!cancelled && isInWebChatMode,
++                      clearNextWebChatNewChatIntent:()=>currentChatHooks?.clearWebChatNewChatIntent?.(),
++                      setConversationHistory:(k,h)=>{
++                        webChatIsolatedConversationKeys.add(k);loadedConversationKeys.add(k);chatHistory.set(k,h);
++                      },
++                      refreshChatPreservingScroll:()=>refreshChat(contentArea,activeItem),
++                      log:(...args)=>appLogger.warn(...args)
++                    },activeItem,key,null,{url:session.chatUrl,id:session.id,model:sessionTarget.modelName},"");
++                  }
+                   const isDeepSeekSession = sessionTarget?.id === "deepseek";
+                   try {
+                     const loadModelName = sessionTarget?.modelName || "chatgpt.com";
+@@ -280895,10 +281607,13 @@
                            modelProviderLabel: m2.kind === "bot" ? "WebChat" : void 0,
                            reasoningDetails: m2.thinking || void 0,
                            webchatChatUrl: m2.kind === "bot" ? session.chatUrl || void 0 : void 0,
@@ -630,7 +1254,23 @@
                      chatHistory.set(key, messages);
                      loadedConversationKeys.add(key);
                      webChatIsolatedConversationKeys.add(key);
-@@ -285941,7 +286284,9 @@
+@@ -285907,9 +286622,15 @@
+           const item = deps.getItem();
+           if (!item) return;
+           void (async () => {
++            const rbRoot=deps.body.querySelector("#llm-main"),scope=rbScope(rbRoot);
+             const key = deps.getConversationKey(item);
+             const { getWebChatTargetByUrl: getWebChatTargetByUrl2 } = await Promise.resolve().then(() => (init_types2(), types_exports));
+             const sessionTarget = getWebChatTargetByUrl2(session.chatUrl);
++            if(sessionTarget?.id==="chatgpt"){
++              if(!deps.isWebChatMode() || !deps.getItem() || deps.getConversationKey(deps.getItem())!==key)return;
++              const a={url:session.chatUrl,id:session.id,model:sessionTarget.modelName};
++              return rbImportChat(deps,item,key,scope,a,host2);
++            }
+             const isDeepSeekSession = sessionTarget?.id === "deepseek";
+             try {
+               const loadModelName = sessionTarget?.modelName || "chatgpt.com";
+@@ -285941,7 +286662,9 @@
                      modelProviderLabel: message.kind === "bot" ? "WebChat" : void 0,
                      reasoningDetails: message.thinking || void 0,
                      webchatChatUrl: message.kind === "bot" ? session.chatUrl || void 0 : void 0,
@@ -641,15 +1281,202 @@
                    });
                  }
                  deps.setStatusMessage?.(
-@@ -285955,6 +286300,7 @@
+@@ -285955,6 +286678,8 @@
                  );
                }
                if (!deps.isWebChatMode()) return;
 +              if (messages.length) clearWebChatConversationForceNewChat(key);
++              if(messages.length)rbSave(scope,messages[0].manualWebChatTarget,messages);
                deps.setConversationHistory(key, messages);
                const lastAssistant = messages.filter((message) => message.role === "assistant").pop();
                deps.setSelectedReasoningLevel(
-@@ -321796,7 +322142,7 @@
+@@ -288971,6 +289696,7 @@
+           `[webchat] + clicked: authMode=${_debugEntry?.authMode}, entryId=${_debugEntry?.entryId}, isWebChat=${_debugEntry?.authMode === "webchat"}`
+         );
+         if (isWebChatMode()) {
++          rbSave(rbScope(body.querySelector("#llm-main")),null);
+           markNextWebChatSendAsNewChat();
+           if (item) {
+             clearTransientComposeStateForItem(item.id);
+@@ -297140,7 +297866,7 @@
+       quotaPendingConversationKey = activeConversationKey;
+       quotaRequestWasPending = isCurrentConversationPending;
+       if (sendBtn) {
+-        sendBtn.style.display = isCurrentConversationPending ? "none" : "";
++        sendBtn.style.display = isCurrentConversationPending && !isWebChatActive ? "none" : "";
+         sendBtn.disabled = !item;
+         sendBtn.title = "Send";
+       }
+@@ -297148,7 +297874,7 @@
+         cancelBtn.style.display = isCurrentConversationPending ? "" : "none";
+       }
+       if (inputBox) {
+-        inputBox.disabled = !item || isCurrentConversationPending && isWebChatActive;
++        inputBox.disabled = !item;
+       }
+       renderQueuedFollowUpInputs();
+     };
+@@ -301220,7 +301946,7 @@
+                   }
+                   return;
+                 }
+-                resetCurrentWebChatConversation();
++                resetCurrentWebChatConversation();rbRestore();
+                 refreshChatPreservingScroll();
+                 const chatShellEl = body.querySelector(
+                   ".llm-chat-shell"
+@@ -301568,9 +302294,69 @@
+       }
+       updatePaperPreviewPreservingScroll();
+     };
++    const rbSwitchSurface=ev=>{
++      const base=rbBaseScope(panelRoot),next=ev.detail;
++      if(!item||!base||!["chat","work"].includes(next)||next===rbSurfaceValue(panelRoot))return;
++      const key=getConversationKey(item);
++      if(isRequestPending(key)||getQueuedFollowUpInputs().length||chatHistory.get(key)?.some(m=>m.streaming)){
++        const status=panelRoot.querySelector("#llm-status");if(status)status.textContent="请等当前问题和队列完成后切换模式";
++        return;
++      }
++      const all=rbRead(rbSurfaceKey);all[base.stable]=next;
++      Zotero.Prefs.set(rbSurfaceKey,JSON.stringify(all),true);
++      rbSurfaces.set(base.slot,next);
++      webChatIsolatedConversationKeys.add(key);loadedConversationKeys.add(key);
++      chatHistory.set(key,[]);markNextWebChatSendAsNewChat();
++      rbRestore();refreshChatPreservingScroll();
++    };
++    panelRoot.addEventListener("rb-surface-change",rbSwitchSurface);
++    panelLifecycle.add(()=>panelRoot.removeEventListener("rb-surface-change",rbSwitchSurface));
++    function rbRestore(){
++      panelRoot.querySelector(".rb-model-bar")?.rbSync();
++      if(!item || !isWebChatMode())return;
++      const s=rbScope(panelRoot),a=rbGet(s),k=getConversationKey(item);
++      if(!s)return;
++      const old=chatHistory.get(k)||[];
++      if(old.some(m=>m.streaming) || isRequestPending(k))return;
++      const last=old.slice().reverse().find(m=>m.webchatChatId||m.manualWebChatTarget);
++      if(!a || a.model!==getSelectedModelInfo().currentModel){
++        if(last){chatHistory.set(k,[]);markNextWebChatSendAsNewChat()}
++        return;
++      }
++      webChatIsolatedConversationKeys.add(k);
++      loadedConversationKeys.add(k);
++      clearWebChatConversationForceNewChat(k);
++      if((last?.webchatChatId||last?.manualWebChatTarget?.id)===a.id && !last.rbPending)return;
++      const cached=rbCache.get(s.slot);
++      if(cached?.id===a.id && cached.h.length){chatHistory.set(k,cached.h);return}
++      const msg=rbLoading(a);
++      const pending=[msg];
++      chatHistory.set(k,pending);
++      const current=()=>panelRoot.isConnected && !setupHandlersCleaned && isWebChatMode() &&
++        rbScope(panelRoot)?.slot===s.slot && rbGet(s)?.id===a.id && getConversationKey(item)===k &&
++        chatHistory.get(k)===pending && pending[0]===msg && getSelectedModelInfo().currentModel===a.model;
++      const win=panelRoot.ownerDocument.defaultView;
++      async function resume(){
++        if(!current())return;
++        if(!panelRoot.getClientRects().length){win.setTimeout(resume,650);return}
++        let rows=[];
++        try{
++          init_client();init_relayServer();
++          const state=Zotero.Server.Endpoints.__webchatRelayStorage?.state;
++          if(state && (state.pendingCommand || !["idle","error","done"].includes(state.status))){
++            win.setTimeout(resume,750);return;
++          }
++          rows=await navigateAndScrape(getRelayBaseUrl(),a.url,a.id,relaySetCommand,relayUpdateTurnState);
++        }catch(e){appLogger.warn("Reading tab restore",e)}
++        const visible=current();
++        if(rbMergeHistory(k,s,a,pending,msg,rows) && visible)refreshChatPreservingScroll();
++      }
++      win.setTimeout(resume,400);
++    }
+     const resetCurrentWebChatConversation = () => {
+       if (!item) return;
+       const key = getConversationKey(item);
++      if(isRequestPending(key))return;
+       clearTransientComposeStateForItem(item.id);
+       webChatIsolatedConversationKeys.add(key);
+       chatHistory.set(key, []);
+@@ -301598,7 +302384,7 @@
+         if (status2) setStatus2(status2, t("Failed to create paper chat"), "error");
+         return;
+       }
+-      resetCurrentWebChatConversation();
++      resetCurrentWebChatConversation();rbRestore();
+       refreshChatPreservingScroll();
+     }
+     const initializeWebChatConversationForCurrentItem = () => {
+@@ -302196,6 +302982,12 @@
+         }
+       }
+       panelRoot.dataset.webchatMode = isWebChat ? "true" : "false";
++      const picker=panelRoot.querySelector(".rb-model-bar");
++      if(picker){
++        const visible=isWebChat && getWebChatTargetByModelName(getSelectedModelInfo().currentModel)?.id==="chatgpt";
++        picker.style.display=visible?"flex":"none";
++        if(visible)picker.rbSync();
++      }
+       syncQueuedFollowUpRegistration();
+       if (paperChatTabBtn) {
+         if (isWebChat) {
+@@ -302279,6 +303071,7 @@
+     restoreDraftInputForCurrentConversation();
+     if (isWebChatMode()) {
+       initializeWebChatConversationForCurrentItem();
++      if(!movingToOwnWebChatSession)rbRestore();
+       refreshChatPreservingScroll();
+     } else if (isPaperMode()) {
+       if (!isStandalonePanel && !isSidePanel) {
+@@ -302699,6 +303492,16 @@
+     queueFollowUpInput = (text10, options) => {
+       const nextQueue = enqueueQueuedFollowUp(getQueuedFollowUpThreadKey(), text10);
+       if (!nextQueue.length) return false;
++      if(isWebChatModeActive()){
++        const e=nextQueue[nextQueue.length-1];
++        e.rbSlot=rbScope(panelRoot)?.slot || null;
++        e.rbWeb=true;e.rbModel=rbSelection(panelRoot);
++        if(e.rbSlot){
++          init_readingContext();
++          e.rbFrozen=captureWebChatReadingContext()
++            .then(context=>context?{context}:{error:"排队时没有取得阅读内容，请重新提问。"},err=>({error:String(err)}));
++        }
++      }
+       if (!options?.preserveInputDraft) {
+         inputBox.value = "";
+         persistDraftInputForCurrentConversation();
+@@ -303142,12 +303945,15 @@
+         scheduleQueuedFollowUpDrain();
+         return;
+       }
++      const head=queuedFollowUpInputs[0];
++      if(Boolean(head.rbWeb)!==Boolean(isWebChatModeActive()) ||
++         head.rbWeb && (!panelRoot.getClientRects().length || (rbScope(panelRoot)?.slot||null)!==head.rbSlot))return;
+       const next = shiftQueuedFollowUp(threadKey);
+       renderQueuedFollowUpInputs();
+       if (!next) return;
+       let queuedInputRestored = false;
+       await doSend({
+-        overrideText: next.text,
++        overrideText: next.text,rbFrozen:next.rbFrozen,rbModel:next.rbModel,
+         preserveInputDraft: true,
+         restoreQueuedInput: () => {
+           queuedInputRestored = true;
+@@ -303159,6 +303965,7 @@
+         scheduleQueuedFollowUpDrainForThread(getQueuedFollowUpThreadKey());
+       }
+     }
++    if(getQueuedFollowUpInputs().length)scheduleQueuedFollowUpDrain();
+     sendBtn.addEventListener("click", (e) => {
+       e.preventDefault();
+       e.stopPropagation();
+@@ -303695,7 +304502,7 @@
+       if (isWebChatMode()) {
+         try {
+           const { relayRequestStop: relayRequestStop2 } = (init_relayServer(), __toCommonJS(relayServer_exports));
+-          relayRequestStop2();
++          if(S3().query.target!=="chatgpt" && rbBusy(S3()))relayRequestStop2();
+         } catch {
+         }
+       }
+@@ -321796,7 +322603,7 @@
        button.id = "llm-reading-toolbar";
        button.type = "button";
        button.className = "toolbar-button";
@@ -658,7 +1485,7 @@
        button.setAttribute("aria-label", button.title);
        button.style.cssText = "width:28px;height:28px;padding:4px;border:0;background:transparent;cursor:pointer";
        button.textContent = "AI";
-@@ -321804,13 +322150,13 @@
+@@ -321804,13 +322611,13 @@
        button.style.fontWeight = "bold";
        button.style.fontSize = "13px";
        button.addEventListener("click", () => {
@@ -677,7 +1504,7 @@
          });
          if (railButton && win) {
            railButton.dispatchEvent(
-@@ -321856,20 +322202,27 @@
+@@ -321856,20 +322663,27 @@
        );
      }
      let refreshTimer;
@@ -709,7 +1536,7 @@
            appLogger.warn(
              `LLM: dedicated pane reconciliation failed: ${String(error)}`
            );
-@@ -321879,44 +322232,60 @@
+@@ -321879,44 +322693,60 @@
      root.setAttribute("data-llm-pane-view", "details");
      const disposeLayout = installSidebarLayoutPreference(doc);
      const libraryPane = installPersistentLibraryChatPane(doc);
@@ -719,8 +1546,46 @@
        event.stopImmediatePropagation();
 -      root.setAttribute("data-llm-pane-view", "details");
 -      sidenav._collapsed = true;
--    };
--    const onClick = (event) => {
++    };
++    const onActivate = (event) => {
++      const candidate = event.target?.closest?.("[data-pane]");
++      const sidenav = candidate?.closest("item-pane-sidenav");
++      const paneID = candidate?.getAttribute("data-pane");
++      if (!sidenav || !candidate || !paneID) return;
++      const pane = sidenav.container?.getPane(paneID);
++      const chatPane = pane?.classList.contains("llm-dedicated-chat-pane") === true;
++      const oldView = root.getAttribute("data-llm-pane-view");
++      const libraryPane2 = doc.getElementById("zotero-item-pane");
++      const emptyLibrary = sidenav.id === "zotero-view-item-sidenav" && Boolean(libraryPane2 && libraryPane2.getAttribute("view-type") !== "item");
++      const enabledNativePane = !chatPane && !emptyLibrary ? sidenav.container?.getEnabledPane?.(paneID) : null;
++      const directSwitch = oldView === "chat" && !!enabledNativePane && typeof sidenav.container?.scrollToPane === "function" && (event.type === "keydown" || event.detail !== 2);
++      if (candidate.hasAttribute("disabled") && !directSwitch) {
++        stop(event);
++        return;
++      }
++      if (chatPane && oldView === "chat" && !sidenav._collapsed) {
++        stop(event);
++        root.setAttribute("data-llm-pane-view", "details");
++        sidenav._collapsed = true;
++        return;
++      }
++      root.setAttribute(
++        "data-llm-pane-view",
++        root.getAttribute("data-llm-sidebar-layout") === "stacked" && (!emptyLibrary || !chatPane) ? "stacked" : chatPane ? "chat" : "details"
++      );
++      syncSidebarSectionLayout(doc);
++      if (directSwitch) {
++        stop(event);
++        if (sidenav._contextNotesPaneVisible) sidenav._contextNotesPaneVisible = false;
++        sidenav._collapsed = false;
++        const container = sidenav.container;
++        void container.scrollToPane(paneID, "instant").catch((error) => {
++          appLogger.warn("LLM: could not open the native sidebar section", error);
++        });
++      }
++      refreshSelectedPane();
+     };
+     const onClick = (event) => {
 -      if (event.button !== 0) return;
 -      const target = event.target;
 -      const button = target?.closest?.("[data-pane]");
@@ -739,54 +1604,18 @@
 -        return;
 -      }
 -      root.setAttribute("data-llm-pane-view", chatPane ? "chat" : "details");
-+    };
-+    const onActivate = (event) => {
-+      const candidate = event.target?.closest?.("[data-pane]");
-+      const sidenav = candidate?.closest("item-pane-sidenav");
-+      const paneID = candidate?.getAttribute("data-pane");
-+      if (!sidenav || !candidate || !paneID) return;
-+      const pane = sidenav.container?.getPane(paneID);
-+      const chatPane = pane?.classList.contains("llm-dedicated-chat-pane") === true;
-+      const oldView = root.getAttribute("data-llm-pane-view");
-       const libraryPane2 = doc.getElementById("zotero-item-pane");
+-      const libraryPane2 = doc.getElementById("zotero-item-pane");
 -      const emptyLibrary = sidenav.id === "zotero-view-item-sidenav" && libraryPane2?.getAttribute("view-type") !== "item";
 -      if (root.getAttribute("data-llm-sidebar-layout") === "stacked" && (!emptyLibrary || root.getAttribute("data-llm-pane-view") !== "chat")) {
 -        root.setAttribute("data-llm-pane-view", "stacked");
-+      const emptyLibrary = sidenav.id === "zotero-view-item-sidenav" && Boolean(libraryPane2 && libraryPane2.getAttribute("view-type") !== "item");
-+      const enabledNativePane = !chatPane && !emptyLibrary ? sidenav.container?.getEnabledPane?.(paneID) : null;
-+      const directSwitch = oldView === "chat" && !!enabledNativePane && typeof sidenav.container?.scrollToPane === "function" && (event.type === "keydown" || event.detail !== 2);
-+      if (candidate.hasAttribute("disabled") && !directSwitch) {
-+        stop(event);
-+        return;
-       }
-+      if (chatPane && oldView === "chat" && !sidenav._collapsed) {
-+        stop(event);
-+        root.setAttribute("data-llm-pane-view", "details");
-+        sidenav._collapsed = true;
-+        return;
-+      }
-+      root.setAttribute(
-+        "data-llm-pane-view",
-+        root.getAttribute("data-llm-sidebar-layout") === "stacked" && (!emptyLibrary || !chatPane) ? "stacked" : chatPane ? "chat" : "details"
-+      );
-       syncSidebarSectionLayout(doc);
-+      if (directSwitch) {
-+        stop(event);
-+        if (sidenav._contextNotesPaneVisible) sidenav._contextNotesPaneVisible = false;
-+        sidenav._collapsed = false;
-+        const container = sidenav.container;
-+        void container.scrollToPane(paneID, "instant").catch((error) => {
-+          appLogger.warn("LLM: could not open the native sidebar section", error);
-+        });
-+      }
-       refreshSelectedPane();
-+    };
-+    const onClick = (event) => {
+-      }
+-      syncSidebarSectionLayout(doc);
+-      refreshSelectedPane();
 +      if (event.button === 0) onActivate(event);
-     };
++    };
 +    const onKeyDown = (event) => {
 +      if (root.getAttribute("data-llm-pane-view") === "chat" && ["Enter", " "].includes(event.key)) onActivate(event);
-+    };
+     };
      doc.addEventListener("click", onClick, true);
 +    doc.addEventListener("keydown", onKeyDown, true);
      const observerID = notifier?.registerObserver(
@@ -797,7 +1626,7 @@
          }
        },
        ["tab"],
-@@ -321932,6 +322301,7 @@
+@@ -321932,6 +322762,7 @@
        if (observerID) notifier?.unregisterObserver(observerID);
        if (refreshTimer !== void 0) win?.clearTimeout(refreshTimer);
        doc.removeEventListener("click", onClick, true);

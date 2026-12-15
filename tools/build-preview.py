@@ -11,7 +11,7 @@ BASE = ROOT / "LLM-for-Zotero-3.9.16.20261108.xpi"
 BASE_HASH = "f4a18f374f37bbc7a163885055226cd64cc2464655d06af8f0609d91eeefb8bd"
 PATCH = ROOT / "tools/snapshot-sidebar.patch"
 BUNDLE = "content/scripts/llmforzotero.js"
-VERSION = "3.9.16.20261213.4"
+VERSION = "3.9.16.20261214.6"
 
 
 def apply_patch(source, patch):

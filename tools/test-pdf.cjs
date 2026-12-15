@@ -1,3 +1,4 @@
+function rbFinish(){}
 const s=require('fs').readFileSync(process.argv[2],'utf8'),assert=require('assert/strict')
 const WEBCHAT_TARGETS=[{id:'chatgpt',hostname:'chatgpt.com',conversationPathPattern:/^\/c\/([A-Za-z0-9_-]+)\/?$/}]
 const pref=new Map(),BINDINGS_PREF='test',Zotero={getMainWindow:()=>globalThis,Prefs:{get:k=>pref.get(k),set:(k,v)=>pref.set(k,v)}}
